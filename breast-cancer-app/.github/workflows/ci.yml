@@ -1,0 +1,66 @@
+name: ci
+on:
+  pull_request:
+  push: { branches: [main] }
+
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    defaults: { run: { working-directory: backend } }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.13", cache: pip }
+      - run: pip install -r requirements-dev.txt
+      - run: ruff check .
+      - run: pytest -q --maxfail=1          # includes model quality gate + API contract tests
+
+  frontend:
+    runs-on: ubuntu-latest
+    defaults: { run: { working-directory: frontend } }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 20 }
+      - run: if [ -f package-lock.json ]; then npm ci; else npm install; fi
+      - run: npm test
+      - run: npm run build
+
+  integration:
+    needs: [backend, frontend]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: echo "API_KEY=ci-test-key" > .env
+      - run: docker compose up -d --build --wait
+      - name: smoke test through the real nginx -> API path
+        run: |
+          curl -fsS http://localhost:8080/api/ready
+          curl -fsS http://localhost:8080/api/samples > samples.json
+          python3 - <<'PY'
+          import json, urllib.request
+          s = json.load(open("samples.json"))
+          def call(f):
+              r = urllib.request.Request("http://localhost:8080/api/predict", json.dumps({"features": f}).encode(),
+                                         {"Content-Type": "application/json"})
+              return json.load(urllib.request.urlopen(r))
+          assert call(s["malignant"])["prediction"] == "malignant"
+          assert call(s["benign"])["prediction"] == "benign"
+          print("e2e ok")
+          PY
+      - run: docker compose logs --tail=50
+        if: failure()
+
+  publish:
+    needs: [integration]
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions: { contents: read, packages: write }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/login-action@v3
+        with: { registry: ghcr.io, username: "${{ github.actor }}", password: "${{ secrets.GITHUB_TOKEN }}" }
+      - uses: docker/build-push-action@v6
+        with: { context: backend, push: true, tags: "ghcr.io/${{ github.repository }}/backend:${{ github.sha }}" }
+      - uses: docker/build-push-action@v6
+        with: { context: frontend, push: true, tags: "ghcr.io/${{ github.repository }}/frontend:${{ github.sha }}" }
