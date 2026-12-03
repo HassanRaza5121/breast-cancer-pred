@@ -30,7 +30,22 @@ async def lifespan(app: FastAPI):
     log.info("model loaded: %s v%s", app.state.predictor.meta["model_name"], app.state.predictor.version)
     yield
 
+class StripPrefixMiddleware:
+    """Vercel forwards the ORIGINAL path (/api/predict); our routes are /predict."""
 
+    def __init__(self, app, prefix: str = ""):
+        self.app = app
+        self.prefix = prefix.rstrip("/")
+
+    async def __call__(self, scope, receive, send):
+        if self.prefix and scope["type"] in ("http", "websocket"):
+            path = scope["path"]
+            if path == self.prefix or path.startswith(self.prefix + "/"):
+                scope = dict(scope)
+                scope["path"] = path[len(self.prefix):] or "/"
+                if scope.get("raw_path"):
+                    scope["raw_path"] = scope["path"].encode()
+        await self.app(scope, receive, send)
 app = FastAPI(
     title="Breast Cancer Diagnosis API",
     version="1.0.0",
@@ -44,7 +59,7 @@ app.add_middleware(
     allow_headers=["Content-Type", "X-API-Key"],
 )
 
-
+app.add_middleware(StripPrefixMiddleware, prefix=os.getenv("STRIP_PREFIX", ""))
 @app.middleware("http")
 async def request_context(request: Request, call_next):
     rid = request.headers.get("X-Request-ID", uuid.uuid4().hex[:12])
